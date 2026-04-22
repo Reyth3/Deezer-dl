@@ -229,7 +229,7 @@ async fn interactive_mode(api: &DeezerApi, format: TrackFormat, output: &PathBuf
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let format = parse_format(&cli.quality);
-    let concurrency = cli.threads;
+    let concurrency = cli.threads.clamp(1, 128);
     let is_interactive = matches!(cli.command, Some(Commands::Interactive) | None);
     let output = cli.output.clone().unwrap_or_else(|| {
         if is_interactive {

@@ -103,7 +103,7 @@ pub struct GwTrack {
     #[serde(rename = "LYRICS")]
     pub lyrics: Option<serde_json::Value>,
     #[serde(rename = "FALLBACK")]
-    pub fallback: Option<serde_json::Value>,
+    pub fallback: Option<Box<GwTrack>>,
     #[serde(rename = "VERSION")]
     pub version: Option<String>,
     #[serde(rename = "POSITION")]

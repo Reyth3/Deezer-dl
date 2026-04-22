@@ -26,55 +26,90 @@ fn sanitize_filename(name: &str) -> String {
         .to_string()
 }
 
-/// Get a download URL for a track at the preferred format, with fallback
+/// Try the Deezer media API with a given token, attempting the preferred format then fallbacks.
+/// Returns `Some((url, format))` on success, `None` if the track is unavailable via this token.
+async fn try_media_api(
+    api: &DeezerApi,
+    token: &str,
+    format: TrackFormat,
+) -> Option<(String, TrackFormat)> {
+    let mut fmt = Some(format);
+    while let Some(f) = fmt {
+        if let Ok(Some(url)) = api.get_track_url(token, f.api_name()).await {
+            return Some((url, f));
+        }
+        fmt = f.fallback();
+    }
+    None
+}
+
+/// Generate a legacy CDN URL for a track candidate, returning the URL and format
+/// if the track has an MD5. Tries the preferred format (checking filesize) then falls back.
+fn legacy_url(track: &GwTrack, format: TrackFormat) -> Option<(String, TrackFormat)> {
+    let md5 = track.md5();
+    if md5.is_empty() {
+        return None;
+    }
+    let media_version = track.media_ver();
+    let sng_id = track.id_str();
+
+    // Try each format in fallback order, preferring one we know has content
+    let mut try_format = Some(format);
+    while let Some(fmt) = try_format {
+        if track.filesize_for_format(fmt) > 0 {
+            let url = crypto::generate_crypted_stream_url(&sng_id, &md5, &media_version, fmt.code());
+            return Some((url, fmt));
+        }
+        try_format = fmt.fallback();
+    }
+    // No filesize info — generate the URL for preferred format anyway and hope for the best
+    let url = crypto::generate_crypted_stream_url(&sng_id, &md5, &media_version, format.code());
+    Some((url, format))
+}
+
+/// Get a download URL for a track at the preferred format, with fallback.
+///
+/// Strategy:
+///   1. Primary track token  → media API (all format fallbacks)
+///   2. FALLBACK track token → media API (all format fallbacks)
+///   3. Primary track MD5   → legacy CDN URL
+///   4. FALLBACK track MD5  → legacy CDN URL
 async fn get_download_url(
     api: &DeezerApi,
     track: &GwTrack,
     format: TrackFormat,
-) -> Result<(String, TrackFormat, bool)> {
-    let current_format = format;
-    let is_crypted;
+) -> Result<(String, TrackFormat)> {
+    let fb = track.fallback.as_deref();
 
-    // Try the new media API first
-    if let Some(token) = &track.track_token {
-        if !token.is_empty() {
-            if let Ok(Some(url)) = api.get_track_url(token, current_format.api_name()).await {
-                return Ok((url, current_format, true));
-            }
-            // Fallback formats with new API
-            let mut fallback = current_format.fallback();
-            while let Some(fb) = fallback {
-                if let Ok(Some(url)) = api.get_track_url(token, fb.api_name()).await {
-                    return Ok((url, fb, true));
-                }
-                fallback = fb.fallback();
+    // 1. Primary token → media API
+    if let Some(token) = track.track_token.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(result) = try_media_api(api, token, format).await {
+            return Ok(result);
+        }
+    }
+
+    // 2. Fallback token → media API (geo-restricted tracks redirect here in the web UI)
+    if let Some(fb) = fb {
+        if let Some(token) = fb.track_token.as_deref().filter(|t| !t.is_empty()) {
+            if let Some(result) = try_media_api(api, token, format).await {
+                return Ok(result);
             }
         }
     }
 
-    // Fallback to legacy URL generation
-    let md5 = track.md5();
-    let media_version = track.media_ver();
-    let sng_id = track.id_str();
-
-    if md5.is_empty() {
-        bail!("Track has no MD5, cannot generate download URL");
+    // 3. Primary track legacy CDN URL
+    if let Some(result) = legacy_url(track, format) {
+        return Ok(result);
     }
 
-    // Try preferred format first
-    let mut try_format = Some(current_format);
-    while let Some(fmt) = try_format {
-        if track.filesize_for_format(fmt) > 0 {
-            let url = crypto::generate_crypted_stream_url(&sng_id, &md5, &media_version, fmt.code());
-            return Ok((url, fmt, true));
+    // 4. Fallback track legacy CDN URL
+    if let Some(fb) = fb {
+        if let Some(result) = legacy_url(fb, format) {
+            return Ok(result);
         }
-        try_format = fmt.fallback();
     }
 
-    // Last resort: try the preferred format anyway
-    let url = crypto::generate_crypted_stream_url(&sng_id, &md5, &media_version, current_format.code());
-    is_crypted = true;
-    Ok((url, current_format, is_crypted))
+    bail!("No download URL available: track has no usable token or MD5 (and no FALLBACK)");
 }
 
 /// Download and decrypt a single track
@@ -93,7 +128,7 @@ pub async fn download_track(
     }
 
     // Get download URL
-    let (url, actual_format, is_crypted) = get_download_url(api, track, format).await?;
+    let (url, actual_format) = get_download_url(api, track, format).await?;
     let extension = actual_format.extension();
 
     // Create output directory
@@ -135,13 +170,9 @@ pub async fn download_track(
         bail!("Downloaded file is empty");
     }
 
-    // Decrypt if needed
-    let final_data = if is_crypted {
-        let blowfish_key = crypto::generate_blowfish_key(&sng_id);
-        crypto::decrypt_stream(&data, &blowfish_key)
-    } else {
-        data
-    };
+    // Decrypt
+    let blowfish_key = crypto::generate_blowfish_key(&sng_id);
+    let final_data = crypto::decrypt_stream(&data, &blowfish_key);
 
     // Remove leading null bytes (depadding) - but not for ftyp (MP4)
     let output_data = if !final_data.is_empty() && final_data[0] == 0 {
@@ -221,7 +252,7 @@ pub async fn download_playlist(
             }
             Err(e) => {
                 failed += 1;
-                pb.println(format!("  [err]  {} — {}", display, e));
+                pb.println(format!("  [err]  {} — {:#}", display, e));
             }
         }
         pb.inc(1);
@@ -296,7 +327,7 @@ pub async fn download_favorites(
             }
             Err(e) => {
                 failed += 1;
-                pb.println(format!("  [err]  {} — {}", display, e));
+                pb.println(format!("  [err]  {} — {:#}", display, e));
             }
         }
         pb.inc(1);
@@ -423,7 +454,7 @@ async fn download_artist_inner(
                 }
                 Err(e) => {
                     total_failed += 1;
-                    track_pb.println(format!("    [err]  {} — {}", display, e));
+                    track_pb.println(format!("    [err]  {} — {:#}", display, e));
                 }
             }
             track_pb.inc(1);
